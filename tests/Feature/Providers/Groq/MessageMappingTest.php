@@ -2,11 +2,13 @@
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Laravel\Ai\AgentUserInteraction\AgentUserInteraction;
 use Laravel\Ai\Files\Base64Document;
 use Laravel\Ai\Files\Base64Image;
 use Laravel\Ai\Files\LocalImage;
 use Tests\Fixtures\Agents\AssistantAgent;
 use Tests\Fixtures\Agents\ToolUsingAgent;
+use Tests\Fixtures\Tools\FileReturningTool;
 
 use function Laravel\Ai\agent;
 
@@ -81,6 +83,36 @@ test('tool result follow up maps assistant and tool result messages', function (
         ->and($toolMsg['content'])->not->toBeEmpty();
 });
 
+test('replaying an openai-issued ag-ui tool result pairs the call and the result', function (): void {
+    Http::fake([
+        'api.groq.com/*' => fakeGroqResponse('Yes, that account is in the list.'),
+    ]);
+
+    $chat = AgentUserInteraction::chat([
+        'threadId' => 'thread-1',
+        'runId' => 'run-1',
+        'messages' => [
+            ['id' => 'u1', 'role' => 'user', 'content' => 'Which accounts can I see?'],
+            ['id' => 'fc_1', 'role' => 'assistant', 'toolCalls' => [
+                ['id' => 'fc_1', 'type' => 'function', 'function' => ['name' => 'list_accounts', 'arguments' => '{}']],
+            ]],
+            ['id' => 'call_1', 'role' => 'tool', 'toolCallId' => 'fc_1', 'content' => 'Carloans365'],
+            ['id' => 'u2', 'role' => 'user', 'content' => 'Is Carloans365 one of them?'],
+        ],
+    ]);
+
+    (new AssistantAgent)->withMessages($chat->history())->prompt($chat, provider: 'groq');
+
+    Http::assertSent(function (Request $request): bool {
+        $messages = json_decode($request->body(), true)['messages'] ?? [];
+        $assistant = collect($messages)->first(fn (array $message): bool => ($message['role'] ?? null) === 'assistant' && isset($message['tool_calls']));
+        $tool = collect($messages)->firstWhere('role', 'tool');
+
+        return ($assistant['tool_calls'][0]['id'] ?? null) === 'call_1'
+            && ($tool['tool_call_id'] ?? null) === 'call_1';
+    });
+});
+
 test('image attachment maps to image url content block', function (): void {
     Http::fake([
         'api.groq.com/*' => fakeGroqResponse('I see an image'),
@@ -142,3 +174,19 @@ test('document attachments throw exception', function (): void {
         provider: 'groq',
     );
 })->throws(InvalidArgumentException::class);
+
+test('files a tool returned are noted in its tool message, since chat completions only take text there', function (): void {
+    Http::fake([
+        'api.groq.com/*' => fakeGroqResponse(),
+    ]);
+
+    agent('Hi.', toolResultWithFilesHistory(), [new FileReturningTool('')])->prompt('Thanks', provider: 'groq');
+
+    $toolMessage = collect(Http::recorded()->first()[0]->data()['messages'])->firstWhere('role', 'tool');
+
+    expect($toolMessage['content'])->toBe(implode("\n", [
+        'Here is the chart.',
+        '(The tool returned the image [red.png], but it could not be sent to this model.)',
+        '(The tool returned the document [report.pdf], but it could not be sent to this model.)',
+    ]));
+});

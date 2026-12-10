@@ -82,6 +82,33 @@ test('streaming handles tool calls', function (): void {
         ->and($streamEndEvents[0]->reason)->toBe(FinishReason::Stop->value);
 });
 
+test('streaming emits the tool input as it arrives, before the tool call', function (): void {
+    Http::fake([
+        '*' => Http::sequence([
+            Http::response($this->ssePayload([
+                $this->chatChunkToolCallStart(0, 'call_123', 'FixedNumberGenerator'),
+                $this->chatChunkToolCallDelta(0, ''),
+                $this->chatChunkToolCallDelta(0, '{"sta'),
+                $this->chatChunkToolCallDelta(0, 'rt":1}'),
+                $this->chatChunkFinish('tool_calls', ['prompt_tokens' => 5, 'completion_tokens' => 10]),
+            ])),
+            Http::response($this->ssePayload([
+                $this->chatChunk(['role' => 'assistant', 'content' => 'The number is 72019']),
+                $this->chatChunkFinish('stop', ['prompt_tokens' => 20, 'completion_tokens' => 5]),
+            ])),
+        ]),
+    ]);
+
+    $events = $this->collectStreamEvents(agent(tools: [new FixedNumberGenerator]));
+
+    expect(toolInputEvents($events))->toBe([
+        ['start', 'call_123', 'FixedNumberGenerator'],
+        ['delta', 'call_123', '{"sta'],
+        ['delta', 'call_123', 'rt":1}'],
+        ['call', 'call_123', ['start' => 1]],
+    ]);
+});
+
 test('streaming tool loop emits a single stream end with accumulated usage', function (): void {
     Http::fake([
         '*' => Http::sequence([
@@ -311,3 +338,17 @@ test('streaming ignores non-url-citation annotation types', function (): void {
 
     expect($citations)->toHaveCount(0);
 });
+
+test('streaming without a finish reason throws', function (): void {
+    Http::fake([
+        '*' => Http::response(
+            body: $this->ssePayload([
+                ['id' => 'chatcmpl-1', 'object' => 'chat.completion.chunk', 'model' => 'anthropic/claude-sonnet-4.6', 'choices' => [['index' => 0, 'delta' => ['role' => 'assistant', 'content' => 'Partial'], 'finish_reason' => null]]],
+            ]),
+            status: 200,
+            headers: ['Content-Type' => 'text/event-stream'],
+        ),
+    ]);
+
+    $this->collectStreamEvents();
+})->throws(StreamErrorException::class, 'The provider ended the stream without completing the step.');
